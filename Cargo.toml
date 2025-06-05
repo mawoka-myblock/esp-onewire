@@ -1,0 +1,17 @@
+[package]
+name = "esp-onewire"
+version = "0.9.0"
+edition = "2024"
+authors = ["Andre Braga Reis <andre@saltwing.com>"]
+description = "A bitbanged implementation of a Maxim 1-Wire bus for ESP32 devices."
+license = "Apache-2.0/MIT"
+repository = "https://github.com/abreis/esp-onewire"
+documentation = "https://docs.rs/esp-onewire"
+keywords = ["onewire", "esp-hal", "esp32", "embedded"]
+categories = ["embedded", "no-std", "hardware-support"]
+readme = "README.md"
+
+[dependencies]
+crc = "3.3.0"
+esp-hal = "=1.0.0-beta.1"
+thiserror = { version = "2.0.12", default-features = false }
