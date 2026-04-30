@@ -214,7 +214,7 @@ where
         }
 
         // Validate the discovered address.
-        Self::check_crc8(&address.to_le_bytes())?;
+        check_crc8(&address.to_le_bytes())?;
 
         Ok(address)
     }
