@@ -13,5 +13,7 @@ readme = "README.md"
 
 [dependencies]
 crc = "3"
-esp-hal = "1"
 thiserror = { version = "2", default-features = false }
+embedded-hal-async = "1"
+embedded-hal = "1"
+embassy-time = "0.5"

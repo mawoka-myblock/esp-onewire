@@ -1,10 +1,13 @@
 #![no_std]
 
-use esp_hal::{
-    delay::Delay,
-    gpio,
-    time::{Duration, Instant},
-};
+// use esp_hal::{
+//     delay::Delay,
+//     time::{Duration, Instant},
+// };
+
+use embassy_time::{Duration, with_timeout};
+use embedded_hal::digital::{InputPin, OutputPin};
+use embedded_hal_async::{delay::DelayNs, digital::Wait};
 use thiserror::Error;
 
 // TODO
@@ -12,10 +15,14 @@ use thiserror::Error;
 // - Make read_bit timings configurable.
 
 /// An instance of the 1-Wire bus.
-pub struct OneWireBus {
-    pin: gpio::Flex<'static>,
+pub struct OneWireBus<'a, P, D>
+where
+    P: InputPin + OutputPin + Wait,
+    D: DelayNs,
+{
+    pin: &'a mut P,
     timings: Timings,
-    delay: Delay,
+    delay: D,
 }
 
 /// 1-Wire bus errors.
@@ -24,6 +31,10 @@ pub enum OneWireBusError {
     /// Expected the bus to become high but timed out.
     #[error("expected the bus to become high but timed out")]
     BusNotHighTimeout,
+
+    /// Expected the bus to become low but timed out.
+    #[error("expected the bus to become low but timed out")]
+    BusNotLowTimeout,
 
     /// No device pulled the bus low during reset.
     #[error("no device pulled the bus low during reset")]
@@ -36,6 +47,10 @@ pub enum OneWireBusError {
     /// CRC-8 checksum failed.
     #[error("crc-8 checksum failed")]
     ChecksumFailed,
+
+    /// PinRead failed.
+    #[error("Reading pin status failed")]
+    PinError,
 }
 
 /// Timings for bitbanging the 1-Wire bus.
@@ -99,24 +114,20 @@ const CMD_MATCH_ROM: u8 = 0x55;
 const CMD_SEARCH_NORMAL: u8 = 0xF0;
 // const CMD_SKIP_ROM: u8 = 0xCC;
 
-impl OneWireBus {
-    pub fn new(onewire_pin: gpio::AnyPin<'static>) -> Self {
-        let mut pin = gpio::Flex::new(onewire_pin);
-        pin.apply_output_config(
-            &gpio::OutputConfig::default()
-                .with_drive_mode(gpio::DriveMode::OpenDrain)
-                .with_pull(gpio::Pull::None)
-                .with_drive_strength(gpio::DriveStrength::_40mA),
-        );
-        pin.set_output_enable(true);
-        pin.set_input_enable(true);
-        pin.set_high();
+impl<'a, P, D> OneWireBus<'a, P, D>
+where
+    P: InputPin + OutputPin + Wait,
+    D: DelayNs,
+{
+    /// Make sure to set P to OpenDrain before.
+    pub fn new(pin: &'a mut P, d: D) -> Result<Self, OneWireBusError> {
+        pin.set_high().map_err(|_| OneWireBusError::PinError)?;
 
-        Self {
+        Ok(Self {
             pin,
             timings: Timings::default(),
-            delay: Delay::new(),
-        }
+            delay: d,
+        })
     }
 
     pub fn with_timings(mut self, timings: Timings) -> Self {
@@ -124,20 +135,20 @@ impl OneWireBus {
         self
     }
 
-    pub fn send_command(&mut self, command: u8, address: u64) -> Result<(), OneWireBusError> {
-        self.reset()?;
-        self.match_address(address);
-        self.write_byte(command);
+    pub async fn send_command(&mut self, command: u8, address: u64) -> Result<(), OneWireBusError> {
+        self.reset().await?;
+        self.match_address(address).await?;
+        self.write_byte(command).await?;
 
         Ok(())
     }
 
     /// Returns the address of the first device found on the bus.
-    pub fn find_first_device(&mut self) -> Result<u64, OneWireBusError> {
+    pub async fn find_first_device(&mut self) -> Result<u64, OneWireBusError> {
         // Begin the 1-Wire search algorithm to discover device addresses.
         // Each 1-Wire device has a unique 64-bit address that we'll discover bit by bit.
-        self.reset()?;
-        self.write_byte(CMD_SEARCH_NORMAL);
+        self.reset().await?;
+        self.write_byte(CMD_SEARCH_NORMAL).await?;
 
         // The 64-bit address we're building.
         let mut address = 0;
@@ -153,8 +164,8 @@ impl OneWireBus {
             // The 1-Wire search algorithm works by having all participating devices
             // send their address bit and its complement for each bit position.
             // We read both to determine if there are conflicts (discrepancies).
-            let false_bit = !self.read_bit(); // Read normal bit (bus is active-low)
-            let true_bit = !self.read_bit(); // Read complement bit
+            let false_bit = !self.read_bit().await?; // Read normal bit (bus is active-low)
+            let true_bit = !self.read_bit().await?; // Read complement bit
 
             // Analyze the two bits to determine the state of this bit position.
             let chosen_bit = match (false_bit, true_bit) {
@@ -199,7 +210,7 @@ impl OneWireBus {
 
             // Send our choice back to the bus so only matching devices continue.
             // This eliminates devices that don't match our chosen path.
-            self.write_bit(chosen_bit);
+            self.write_bit(chosen_bit).await?;
         }
 
         // Validate the discovered address.
@@ -220,28 +231,22 @@ impl OneWireBus {
     ///
     /// Returns an error if no device responds to the reset pulse.
     #[inline]
-    pub fn reset(&mut self) -> Result<(), OneWireBusError> {
+    pub async fn reset(&mut self) -> Result<(), OneWireBusError> {
         // Release the bus prior to a reset (pin is open-drain).
-        self.pin.set_high();
+        self.pin.set_high().map_err(|_| OneWireBusError::PinError)?;
 
-        self.wait_for_high()?;
+        self.wait_for_high(250).await?;
         // Master pulls the line LOW for 480µs, then releases it.
-        self.pin.set_low();
-        self.delay.delay_micros(self.timings.reset_time_high_us);
-        self.pin.set_high();
+        self.pin.set_low().map_err(|_| OneWireBusError::PinError)?;
+        self.delay.delay_ms(self.timings.reset_time_high_us).await;
+        self.pin.set_high().map_err(|_| OneWireBusError::PinError)?;
         // Master listens for 480µs.
         // Slaves pull the line low for 60-240µs if they are present.
-        let mut device_present = false;
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_micros(self.timings.reset_time_low_us as u64) {
-            // Keep checking the line until we hear a slave pulling it low.
-            if !device_present {
-                device_present = self.pin.is_low();
-            }
-            self.delay.delay_micros(20);
-        }
+        let res = self
+            .wait_for_low(self.timings.reset_time_low_us as u64)
+            .await;
 
-        if device_present {
+        if res.is_ok() {
             Ok(())
         } else {
             Err(OneWireBusError::DeviceNotPresent)
@@ -249,71 +254,81 @@ impl OneWireBus {
     }
 
     #[inline]
-    fn wait_for_high(&self) -> Result<(), OneWireBusError> {
-        let instant = Instant::now();
-
-        while instant.elapsed() < Duration::from_micros(250) {
-            if self.pin.is_high() {
-                return Ok(());
-            }
-            self.delay.delay_micros(10);
-        }
-
-        Err(OneWireBusError::BusNotHighTimeout)
+    async fn wait_for_high(&mut self, timeout_us: u64) -> Result<(), OneWireBusError> {
+        return match with_timeout(Duration::from_micros(timeout_us), self.pin.wait_for_high()).await
+        {
+            Ok(_) => Ok(()),
+            Err(_) => Err(OneWireBusError::BusNotHighTimeout),
+        };
     }
 
     #[inline]
-    pub fn write_byte(&mut self, byte: u8) {
+    async fn wait_for_low(&mut self, timeout_us: u64) -> Result<(), OneWireBusError> {
+        return match with_timeout(Duration::from_micros(timeout_us), self.pin.wait_for_high()).await
+        {
+            Ok(_) => Ok(()),
+            Err(_) => Err(OneWireBusError::BusNotLowTimeout),
+        };
+    }
+
+    #[inline]
+    pub async fn write_byte(&mut self, byte: u8) -> Result<(), OneWireBusError> {
         for i in 0..8 {
-            self.delay.delay_micros(self.timings.recovery_time_us);
+            self.delay.delay_us(self.timings.recovery_time_us).await;
             let bit_value = (byte >> i) & 1 == 1;
-            self.write_bit(bit_value);
+            self.write_bit(bit_value).await?;
         }
+        Ok(())
     }
 
     #[inline]
-    pub fn write_bytes(&mut self, bytes: &[u8]) {
+    pub async fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), OneWireBusError> {
         for byte in bytes {
-            self.write_byte(*byte);
+            self.write_byte(*byte).await?;
         }
+        Ok(())
     }
 
     #[inline(always)]
-    fn write_bit(&mut self, value: bool) {
+    async fn write_bit(&mut self, value: bool) -> Result<(), OneWireBusError> {
         if value {
-            self.pin.set_low();
-            self.delay.delay_micros(self.timings.write_1_low_time_us);
-            self.pin.set_high();
+            self.pin.set_low().map_err(|_| OneWireBusError::PinError)?;
+            self.delay.delay_us(self.timings.write_1_low_time_us).await;
+            self.pin.set_high().map_err(|_| OneWireBusError::PinError)?;
             self.delay
-                .delay_micros(self.timings.time_slot_us - self.timings.write_1_low_time_us);
+                .delay_us(self.timings.time_slot_us - self.timings.write_1_low_time_us)
+                .await;
         } else {
-            self.pin.set_low();
-            self.delay.delay_micros(self.timings.write_0_low_time_us);
-            self.pin.set_high();
+            self.pin.set_low().map_err(|_| OneWireBusError::PinError)?;
+            self.delay.delay_us(self.timings.write_0_low_time_us).await;
+            self.pin.set_high().map_err(|_| OneWireBusError::PinError)?;
             self.delay
-                .delay_micros(self.timings.time_slot_us - self.timings.write_0_low_time_us);
+                .delay_us(self.timings.time_slot_us - self.timings.write_0_low_time_us)
+                .await;
         }
+        Ok(())
     }
 
     #[inline]
-    pub fn match_address(&mut self, address: u64) {
-        self.write_byte(CMD_MATCH_ROM);
-        self.write_bytes(&address.to_le_bytes());
+    pub async fn match_address(&mut self, address: u64) -> Result<(), OneWireBusError> {
+        self.write_byte(CMD_MATCH_ROM).await?;
+        self.write_bytes(&address.to_le_bytes()).await?;
+        Ok(())
     }
 
     #[inline]
-    fn read_bit(&mut self) -> bool {
-        self.pin.set_low();
-        self.delay.delay_micros(6);
-        self.pin.set_high();
-        self.delay.delay_micros(9);
-        let read_bit = self.pin.is_high();
-        self.delay.delay_micros(55);
-        read_bit
+    async fn read_bit(&mut self) -> Result<bool, OneWireBusError> {
+        self.pin.set_low().map_err(|_| OneWireBusError::PinError)?;
+        self.delay.delay_us(6).await;
+        self.pin.set_high().map_err(|_| OneWireBusError::PinError)?;
+        self.delay.delay_us(9).await;
+        let read_bit = self.pin.is_high().map_err(|_| OneWireBusError::PinError)?;
+        self.delay.delay_us(55).await;
+        Ok(read_bit)
     }
 
     #[inline]
-    fn read_byte(&mut self) -> u8 {
+    async fn read_byte(&mut self) -> Result<u8, OneWireBusError> {
         // This approach reads bits LSB-first and constructs the byte accordingly.
         // (0..8) iterates from 0 to 7, representing the bit positions.
         // `fold` starts with an accumulator `0u8`.
@@ -321,19 +336,25 @@ impl OneWireBus {
         //   - `self.read_bit()` reads the physical bit (LSB first for 1-Wire).
         //   - If the bit is 1, it's placed at `(1 << bit_index)` in the accumulator.
         //   - If 0, the accumulator remains unchanged for that bit position.
-        (0..8).fold(0u8, |byte_accumulator, bit_index| {
-            if self.read_bit() {
-                byte_accumulator | (1 << bit_index)
-            } else {
-                byte_accumulator
+        let mut byte = 0u8;
+
+        for bit_index in 0..8 {
+            if self.read_bit().await? {
+                byte |= 1 << bit_index;
             }
-        })
+        }
+
+        Ok(byte)
     }
 
     #[inline]
-    pub fn read_bytes<const N: usize>(&mut self, buffer: &mut [u8; N]) {
+    pub async fn read_bytes<const N: usize>(
+        &mut self,
+        buffer: &mut [u8; N],
+    ) -> Result<(), OneWireBusError> {
         for entry in buffer.iter_mut() {
-            *entry = self.read_byte();
+            *entry = self.read_byte().await?;
         }
+        Ok(())
     }
 }
