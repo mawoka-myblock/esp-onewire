@@ -219,14 +219,6 @@ where
         Ok(address)
     }
 
-    pub fn check_crc8(data: &[u8]) -> Result<(), OneWireBusError> {
-        const CRC_MAXIM: crc::Crc<u8> = crc::Crc::<u8>::new(&crc::CRC_8_MAXIM_DOW);
-        if CRC_MAXIM.checksum(data) != 0 {
-            return Err(OneWireBusError::ChecksumFailed);
-        }
-        Ok(())
-    }
-
     /// Send a reset sequence to the 1-Wire bus.
     ///
     /// Returns an error if no device responds to the reset pulse.
@@ -357,4 +349,12 @@ where
         }
         Ok(())
     }
+}
+
+pub fn check_crc8(data: &[u8]) -> Result<(), OneWireBusError> {
+    const CRC_MAXIM: crc::Crc<u8> = crc::Crc::<u8>::new(&crc::CRC_8_MAXIM_DOW);
+    if CRC_MAXIM.checksum(data) != 0 {
+        return Err(OneWireBusError::ChecksumFailed);
+    }
+    Ok(())
 }
